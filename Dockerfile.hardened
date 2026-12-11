@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1
+
+# =============================================================================
+# STAGE 1 : BUILDER (Installation isolée des dépendances Python dans /opt/venv)
+# =============================================================================
+# Le builder utilise le Python de Debian 13 (/usr/bin/python3), le même que celui
+# de l'image distroless finale. Un venv créé avec python:3.13-slim pointerait vers
+# /usr/local/bin/python3, absent de distroless : /opt/venv/bin/python3 serait un
+# lien symbolique cassé au runtime.
+FROM debian:13-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VIRTUAL_ENV=/opt/venv
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+RUN python3 -m venv ${VIRTUAL_ENV}
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y pip
+
+# pip est retiré du venv final : inutile au runtime, il permettrait à un attaquant
+# d'installer des outils et embarque ses propres copies de bibliothèques (setuptools…).
+
+# =============================================================================
+# STAGE 2 : RUNTIME DISTROLESS NON-ROOT (Zéro shell, zéro outil d'attaque)
+# =============================================================================
+FROM gcr.io/distroless/python3-debian13:nonroot AS runtime
+
+LABEL project="Python Insecure App" \
+      service="FastAPI" \
+      security.hardened="distroless-nonroot"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"
+
+WORKDIR /app
+
+# On copie UNIQUEMENT l'environnement virtuel et le code applicatif depuis le builder.
+# Les fichiers restent propriété de root (lecture seule pour nonroot) : un attaquant
+# qui obtient une RCE ne peut ni modifier le code ni injecter un paquet dans le venv.
+COPY --from=builder /opt/venv /opt/venv
+COPY app ./app
+
+# Exécution strictement non-root (UID 65532)
+USER nonroot:nonroot
+
+EXPOSE 1337
+ENTRYPOINT ["/opt/venv/bin/python3", "-m", "fastapi", "run", "app/main.py", "--port", "1337"]
