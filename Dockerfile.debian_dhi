@@ -34,4 +34,11 @@ COPY --from=build /usr/local/lib /usr/local/lib
 COPY --from=build ${VIRTUAL_ENV} ${VIRTUAL_ENV}
 COPY app app
 EXPOSE ${INTERNAL_SERVICE_PORT}
+# HEALTHCHECK en forme exec via python3 : ne dépend ni d'un shell ni de curl/wget
+# (fonctionne aussi sur les images distroless / sans shell).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+	CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:1337/docs', timeout=3)"]
+# USER explicite (UID numérique) : l'image de base tourne déjà en nonroot (65532),
+# mais l'expliciter rend la contrainte vérifiable (Checkov CKV_DOCKER_3, runAsNonRoot).
+USER 65532:65532
 ENTRYPOINT [ "python3", "-m", "fastapi", "run", "app/main.py", "--port", "1337" ]
