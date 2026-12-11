@@ -23,5 +23,9 @@ RUN addgroup -S $NONROOT \
 	&& python3 -m uv pip install --no-cache --no-deps -r requirements/common.txt
 USER $NONROOT
 COPY --chown=$NONROOT app app
+# HEALTHCHECK en forme exec via python3 : ne dépend ni d'un shell ni de curl/wget
+# (fonctionne aussi sur les images distroless / sans shell).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+	CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:1337/docs', timeout=3)"]
 ENTRYPOINT [ "" ]
 CMD [ "python3", "-m", "fastapi", "run", "app/main.py", "--port", "1337" ]
