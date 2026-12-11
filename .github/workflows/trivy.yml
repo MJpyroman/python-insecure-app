@@ -35,3 +35,59 @@ jobs:
         if: always() # Publie le rapport même si Trivy a échoué
         with:
           sarif_file: "trivy-results.sarif"
+
+      # --- Triage contextualisé (Contexte x Sévérité x Exploitabilité) ---------
+      # Rapport JSON natif, toutes sévérités : le moteur de triage priorise lui-même.
+      # Tous les paramètres sont explicites pour ne rien hériter de l'appel précédent.
+      - name: Run Trivy in FS mode (JSON report for triage)
+        uses: aquasecurity/trivy-action@master
+        if: always()
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "json"
+          output: "trivy-report.json"
+          severity: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Download CISA KEV catalog
+        if: always()
+        run: |
+          if ! curl -fsSL --retry 3 -o kev.json \
+              https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json; then
+            echo "::warning title=CISA KEV::Catalogue KEV indisponible, triage sans renseignement KEV."
+            echo '{"vulnerabilities": []}' > kev.json
+          fi
+
+      - name: SCA triage engine (Quality Gate P0)
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          python3 triage_engine.py \
+            --input trivy-report.json \
+            --asset-name "${{ github.event.repository.name }}" \
+            --asset-context INTERNET_FACING_CRITICAL \
+            --kev-catalog kev.json \
+            --fail-on P0 > triage.txt 2>&1
+          rc=$?
+          cat triage.txt
+          {
+            echo "## 🛡️ Triage SCA (Contexte × Sévérité × Exploitabilité)"
+            echo '```'
+            cat triage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Triage SCA::$(grep -m1 '^Synthèse' triage.txt || echo "échec du triage (code $rc)")"
+          exit $rc
+
+      - name: Upload triage reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sca-triage-reports
+          path: |
+            trivy-report.json
+            triage.txt
+          if-no-files-found: warn
