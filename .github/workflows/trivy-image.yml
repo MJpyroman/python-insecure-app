@@ -1,0 +1,75 @@
+name: DevSecOps - Trivy Container Image Scan
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  security-events: write # Permet de publier les alertes SARIF dans l'onglet Security de GitHub
+
+jobs:
+  docker-build-and-scan:
+    name: Build & Scan Docker Image (Trivy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build -f Dockerfile.hardened -t python-insecure-app:${{ github.sha }} .
+
+      - name: Run Trivy Vulnerability Scanner (Image Mode)
+        id: trivy_scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "python-insecure-app:${{ github.sha }}"
+          format: "sarif"
+          output: "trivy-image-results.sarif"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1" # Quality Gate bloquante si une faille HIGH/CRITICAL corrigeable est présente
+          ignore-unfixed: true
+          # Sans cela, trivy-action ignore `severity` en SARIF et la gate bloque sur TOUTES les sévérités.
+          limit-severities-for-sarif: true
+
+      # --- Détail lisible quand la Quality Gate échoue ---------------------------
+      # Le SARIF part dans un fichier : sans ces étapes, le log n'affiche que "exit code 1".
+      - name: Trivy details on failure (table)
+        if: failure() && steps.trivy_scan.outcome == 'failure'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "python-insecure-app:${{ github.sha }}"
+          format: "table"
+          output: "trivy-image-table.txt"
+          severity: "HIGH,CRITICAL"
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Print vulnerability table (logs + job summary)
+        if: failure() && steps.trivy_scan.outcome == 'failure'
+        run: |
+          cat trivy-image-table.txt
+          {
+            echo "## ❌ Quality Gate Trivy Image : vulnérabilités HIGH/CRITICAL corrigeables"
+            echo '```'
+            cat trivy-image-table.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy Image SARIF report to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-image-results.sarif"
+
+      - name: Upload Trivy Image Report Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-image-results.sarif
+          path: trivy-image-results.sarif
+          retention-days: 14

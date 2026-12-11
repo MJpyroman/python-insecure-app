@@ -20,6 +20,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Trivy Vulnerability Scanner in FS (Filesystem) mode
+        id: trivy_scan
         uses: aquasecurity/trivy-action@master
         with:
           scan-type: "fs"
@@ -29,9 +30,92 @@ jobs:
           severity: "HIGH,CRITICAL"
           exit-code: "1" # Code de sortie 1 = fait échouer le job si une faille HIGH/CRITICAL est détectée
           ignore-unfixed: true # Ne bloque pas s'il n'existe aucun correctif officiel (évite de paralyser les équipes sans solution)
+          # Sans cela, trivy-action ignore `severity` en SARIF et la gate bloque sur TOUTES les sévérités.
+          limit-severities-for-sarif: true
+
+      # --- Détail lisible quand la Quality Gate échoue ---------------------------
+      # Le SARIF part dans un fichier : sans ces étapes, le log n'affiche que "exit code 1".
+      - name: Trivy details on failure (table)
+        if: failure() && steps.trivy_scan.outcome == 'failure'
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "table"
+          output: "trivy-fs-table.txt"
+          severity: "HIGH,CRITICAL"
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Print vulnerability table (logs + job summary)
+        if: failure() && steps.trivy_scan.outcome == 'failure'
+        run: |
+          cat trivy-fs-table.txt
+          {
+            echo "## ❌ Quality Gate Trivy FS : vulnérabilités HIGH/CRITICAL corrigeables"
+            echo '```'
+            cat trivy-fs-table.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Trivy SARIF report to GitHub Security
         uses: github/codeql-action/upload-sarif@v3
         if: always() # Publie le rapport même si Trivy a échoué
         with:
           sarif_file: "trivy-results.sarif"
+
+      # --- Triage contextualisé (Contexte x Sévérité x Exploitabilité) ---------
+      # Rapport JSON natif, toutes sévérités : le moteur de triage priorise lui-même.
+      # Tous les paramètres sont explicites pour ne rien hériter de l'appel précédent.
+      - name: Run Trivy in FS mode (JSON report for triage)
+        uses: aquasecurity/trivy-action@master
+        if: always()
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "json"
+          output: "trivy-report.json"
+          severity: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Download CISA KEV catalog
+        if: always()
+        run: |
+          if ! curl -fsSL --retry 3 -o kev.json \
+              https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json; then
+            echo "::warning title=CISA KEV::Catalogue KEV indisponible, triage sans renseignement KEV."
+            echo '{"vulnerabilities": []}' > kev.json
+          fi
+
+      - name: SCA triage engine (Quality Gate P0)
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          python3 triage_engine.py \
+            --input trivy-report.json \
+            --asset-name "${{ github.event.repository.name }}" \
+            --asset-context INTERNET_FACING_CRITICAL \
+            --kev-catalog kev.json \
+            --fail-on P0 > triage.txt 2>&1
+          rc=$?
+          cat triage.txt
+          {
+            echo "## 🛡️ Triage SCA (Contexte × Sévérité × Exploitabilité)"
+            echo '```'
+            cat triage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Triage SCA::$(grep -m1 '^Synthèse' triage.txt || echo "échec du triage (code $rc)")"
+          exit $rc
+
+      - name: Upload triage reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sca-triage-reports
+          path: |
+            trivy-report.json
+            triage.txt
+          if-no-files-found: warn
